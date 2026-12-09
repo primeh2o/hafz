@@ -1,0 +1,997 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head>
+    <script>
+      (function() {
+        // Capture host references before any artifact code runs: Window.parent
+        // is [Replaceable] (a top-level `var parent` in artifact code would
+        // replace the accessor with a data property), and a top-level
+        // `const crypto` would shadow the global — either would otherwise
+        // silently break the bridge for artifacts that worked before.
+        const realParent = window.parent;
+        const downloadTarget = '/';
+        const cryptoObj = window.crypto;
+        const RealURL = URL;
+        const realDecodeURIComponent = decodeURIComponent;
+        const RealTextEncoder = TextEncoder;
+        const realAtob = atob;
+        const realHistory = window.history;
+        const RealHashChangeEvent = window.HashChangeEvent;
+        const realDispatchEvent = window.dispatchEvent.bind(window);
+        // html-to-image is only used by takeScreenshot: fetched on first use, not as a
+        // parser-blocking tag. Native fetch, captured before the proxy override below.
+        const realFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+        const HTML_TO_IMAGE_SRC = "https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js";
+        const HTML_TO_IMAGE_INTEGRITY = "sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==";
+        let htmlToImageLoad = null;
+        const loadHtmlToImage = () => {
+          if (!htmlToImageLoad) {
+            htmlToImageLoad = (realFetch
+              ? realFetch(HTML_TO_IMAGE_SRC, { integrity: HTML_TO_IMAGE_INTEGRITY, credentials: 'omit', referrerPolicy: 'no-referrer' })
+              : Promise.reject(new Error('fetch unavailable'))
+            )
+              .then((res) => {
+                if (!res.ok) throw new Error('html-to-image failed to load (' + res.status + ')');
+                return res.text();
+              })
+              .then((source) => {
+                // UMD bundle: hide the artifact's AMD/CommonJS globals so it takes the
+                // window-global branch; inline script text runs synchronously on insert.
+                const hidden = ['define', 'module', 'exports'].map((k) => {
+                  const entry = { k, own: Object.prototype.hasOwnProperty.call(window, k), v: window[k] };
+                  try { window[k] = undefined; } catch (e) {}
+                  return entry;
+                });
+                try {
+                  const el = document.createElement('script');
+                  el.text = source;
+                  (document.head || document.documentElement).appendChild(el);
+                } finally {
+                  hidden.forEach(({ k, own, v }) => {
+                    try { if (own) { window[k] = v; } else { delete window[k]; } } catch (e) {}
+                  });
+                }
+                if (!window.htmlToImage) throw new Error('html-to-image unavailable after load');
+                return window.htmlToImage;
+              });
+            // A failed load may be transient; let the next screenshot retry.
+            htmlToImageLoad.catch(() => { htmlToImageLoad = null; });
+          }
+          return htmlToImageLoad;
+        };
+        // crypto.randomUUID exists only in Secure Contexts; fall back to a
+        // unique non-crypto id elsewhere (http://LAN-IP dev flows) —
+        // uniqueness is what the bridge needs, unpredictability is
+        // defense-in-depth on top of the source guards.
+        const newRequestId =
+          cryptoObj && typeof cryptoObj.randomUUID === "function"
+            ? function () { return cryptoObj.randomUUID(); }
+            : function () { return Date.now() + "-" + Math.random(); };
+
+        // Bridge request ids are crypto-random (not sequential) so they
+        // cannot be predicted by other frames in the tab.
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        // storage.get and .list calls not yet answered, read by the parent at this frame's 'load' (an answer may restyle the page); counted
+        // here, not there, because WebKit can run this frame's 'load' in the parent before a message posted while parsing has arrived.
+        let storageReadsOut = 0;
+        try { Object.defineProperty(window, '__storageReadsOut', { configurable: true, get: () => storageReadsOut }); } catch (e) {}
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+              storageReadsOut += 1;
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+              storageReadsOut += 1;
+            });
+          }
+        };
+
+        // Same as installObjectUrlProxy in @ant/chat's sandboxObjectUrlProxy.ts, which gives the reasons; change both together.
+        const blobsByUrl = new Map();
+        const realCreateObjectURL = URL.createObjectURL;
+        const realRevokeObjectURL = URL.revokeObjectURL;
+        const hasNoOrigin = window.origin === "null";
+        URL.createObjectURL = (blob) => {
+          const type = String(blob?.type);
+          const url = !hasNoOrigin && /^image[/](png|jpe?g|gif|webp|avif|bmp|hei[cf])$/.test(type)
+            ? realCreateObjectURL(blob.slice(0, blob.size, type))
+            : `blob-request://blob-${Date.now()}-${Math.random()}`;
+          blobsByUrl.set(url, blob);
+          return url;
+        };
+        URL.revokeObjectURL = (url) => {
+          setTimeout(() => blobsByUrl.delete(url));
+          realRevokeObjectURL(url);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = newRequestId();
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Null-body statuses: Response(stream, {status: 204}) throws
+                // per the Fetch spec, which would escape this resolver and
+                // hang the artifact's await forever.
+                if (response.status === 204 || response.status === 205 || response.status === 304) {
+                  try {
+                    resolve(new Response(null, {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers
+                    }));
+                  } catch (err) {
+                    // Invalid statusText/header bytes can throw here too.
+                    reject(new TypeError(
+                      'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                    ));
+                  }
+                  return;
+                }
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream. Response()
+                // requires status in [200, 599]; an opaque/no-cors fetch
+                // forwards status 0, which would throw here and escape the
+                // resolver, hanging the artifact's await. Surface it as a
+                // network-error-shaped rejection instead.
+                try {
+                  resolve(new Response(stream, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: response.headers
+                  }));
+                } catch (err) {
+                  streamControllers.delete(channelId);
+                  reject(new TypeError(
+                    'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                  ));
+                }
+              },
+              reject,
+              channelId
+            });
+            
+            realParent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          // Only the embedding parent may drive the bridge — sibling and
+          // nested frames can also postMessage into this window.
+          if (event.source !== realParent) return;
+          if (event.data.type === 'takeScreenshot') {
+            // Echo the request's nonce so the requester can correlate the
+            // reply to ITS request — a reply without the expected nonce
+            // (e.g. from a stale pre-remount artifact) is ignored upstream.
+            const screenshotNonce = event.data.nonce;
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures and toPng errors so the parent always
+            // gets a response instead of hanging forever.
+            try {
+              const htmlToImage = await loadHtmlToImage();
+              // Draws only the top, 630/1200 of the width tall, as the link preview is 1200x630. `height` also shortens html-to-image's copy of the root and
+              // what its % min- and max-height resolve against, which moves centred content; `style` undoes that. Keep in step with app/page.tsx.
+              const previewHeight = Math.ceil((rootElement.offsetWidth * 630) / 1200);
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                ...(rootElement.offsetHeight > previewHeight && {
+                  height: previewHeight,
+                  style: { height: window.getComputedStyle(rootElement).height, minHeight: '0', maxHeight: 'none' },
+                }),
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              realParent.postMessage({
+                type: 'screenshotData',
+                nonce: screenshotNonce,
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            storageReadsOut -= 1;
+            if (event.data.error) {
+              callback.reject(Object.assign(new Error(event.data.error), { code: event.data.code }));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            storageReadsOut -= 1;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        // An SVG <a> exposes href as an SVGAnimatedString; its baseVal is the attribute
+        // as written, so resolve it against the base URL as the browser does for an HTML <a>.
+        const resolvedHref = (linkEl) => {
+          if (typeof linkEl.href === "string") return linkEl.href;
+          const written = linkEl.href?.baseVal;
+          // A same-document SVG link, such as one that begins an animation, stays with the browser.
+          if (!written || written.trim().startsWith("#")) return "";
+          try {
+            return new RealURL(written, linkEl.baseURI).href;
+          } catch (error) {
+            return written;
+          }
+        };
+
+        // This frame's URL is about:srcdoc, so the browser resolves "#id" against the renderer
+        // page and would load that page in the frame instead of scrolling.
+        const sameDocumentFragment = (linkEl) => {
+          const written = linkEl.getAttribute("href")?.trim();
+          if (!written?.startsWith("#") || document.querySelector("base[href]")) return null;
+          return written.slice(1);
+        };
+
+        // Same as focusFragmentTarget in app/page.tsx; change both together.
+        const focusFragmentTarget = (target, focusVisible) => {
+          if (!document.hasFocus() || target === document.body) return;
+          target.focus({ preventScroll: true, focusVisible });
+          if (document.activeElement === target || target.hasAttribute("tabindex")) return;
+          const takeBack = () => {
+            if (document.activeElement === target) return;
+            target.removeAttribute("tabindex");
+            target.removeEventListener("blur", takeBack);
+          };
+          target.setAttribute("tabindex", "-1");
+          target.addEventListener("blur", takeBack);
+          target.focus({ preventScroll: true, focusVisible });
+          takeBack();
+        };
+
+        // Not location.replace: a navigation also scrolls and moves focus. replaceState fires no hashchange, so the page is told here.
+        const moveAddress = (fragment) => {
+          const oldURL = window.location.href;
+          const newURL = new RealURL("#" + fragment, oldURL).href;
+          if (newURL === oldURL) return;
+          try {
+            realHistory.replaceState(realHistory.state, "", newURL);
+          } catch (error) {
+            // Safari and Firefox throw when it is called too often.
+            return;
+          }
+          setTimeout(() => realDispatchEvent(new RealHashChangeEvent("hashchange", { oldURL, newURL })));
+        };
+
+        const scrollToFragment = (fragment, linkEl) => {
+          let decoded = fragment;
+          try {
+            decoded = realDecodeURIComponent(fragment);
+          } catch (error) {}
+          let target = document.getElementById(fragment) ?? document.getElementById(decoded);
+          for (const named of target ? [] : document.getElementsByName(decoded)) {
+            if (named.localName === "a") {
+              target = named;
+              break;
+            }
+          }
+          if (target) {
+            target.scrollIntoView();
+            focusFragmentTarget(target, linkEl.matches(":focus-visible"));
+          } else if (decoded.toLowerCase() === "top") {
+            window.scrollTo(0, 0);
+          } else {
+            return false;
+          }
+          return true;
+        };
+
+        // Same decoder as dataUrlFile in app/page.tsx; change both together.
+        const hexPair = /^[0-9a-f]{2}$/i;
+        const dataUrlFile = (href) => {
+          const hash = href.indexOf("#");
+          const url = hash === -1 ? href : href.slice(0, hash);
+          const comma = url.indexOf(",");
+          if (comma === -1) return null;
+          const header = url.slice(0, comma);
+          const payload = url.slice(comma + 1);
+          const mimeMatch = header.match(/data:([^;]+)/);
+          const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+          const declaredBase64 = header
+            .split(";")
+            .slice(1)
+            .some((param) => param.trim().toLowerCase() === "base64");
+          const type = mimeMatch ? mimeMatch[1].trim().toLowerCase() : "";
+          const binaryType = type !== "" && !type.startsWith("text/");
+          if (declaredBase64 || (binaryType && !payload.includes("%"))) {
+            let binary = null;
+            try {
+              binary = realAtob(
+                payload.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
+              );
+            } catch (error) {
+              if (declaredBase64) return null;
+            }
+            if (binary !== null) {
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+              }
+              return { mimeType, data: bytes.buffer };
+            }
+          }
+          const input = new RealTextEncoder().encode(payload);
+          const bytes = new Uint8Array(input.length);
+          let length = 0;
+          for (let i = 0; i < input.length; i++) {
+            if (input[i] === 0x25 && i + 2 < input.length) {
+              const pair = String.fromCharCode(input[i + 1], input[i + 2]);
+              if (hexPair.test(pair)) {
+                bytes[length++] = parseInt(pair, 16);
+                i += 2;
+                continue;
+              }
+            }
+            bytes[length++] = input[i];
+          }
+          return { mimeType, data: bytes.slice(0, length).buffer };
+        };
+
+        const onLinkClick = (event) => {
+          // Not instanceof Element: an artifact's own top-level class Element shadows the global.
+          if (typeof event.target?.closest !== "function") return;
+    
+          const linkEl = event.target.closest("a, area[href]");
+          const href = linkEl && resolvedHref(linkEl);
+          if (!href) return;
+
+          const fragment = sameDocumentFragment(linkEl);
+          if (fragment !== null) {
+            const handledByArtifact = event.defaultPrevented;
+            event.preventDefault();
+            if (handledByArtifact || fragment === "") return;
+            // Not for a script's click while the person is in the chat: the page may take the keyboard when its address changes.
+            if (false && (event.isTrusted || document.hasFocus())) moveAddress(fragment);
+            if (scrollToFragment(fragment, linkEl)) return;
+            // A fragment that names nothing in the artifact may name something in the host,
+            // such as a project thread. The artifact's own listeners still see the click.
+            realParent.postMessage({ type: 'openExternal', href }, '*');
+            return;
+          }
+          const filename = linkEl.getAttribute("download") ?? "";
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          followLink(href, filename);
+        };
+
+        const followLink = (href, filename) => {
+          if (/^blob(-request)?:/.test(href)) {
+            const blob = blobsByUrl.get(href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              realParent.postMessage({
+                type: "downloadFile",
+                filename,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              }, downloadTarget);
+            });
+          } else if (href.startsWith("data:")) {
+            const file = dataUrlFile(href);
+            if (!file) return;
+            realParent.postMessage({
+              type: "downloadFile",
+              filename,
+              data: file.data,
+              mimeType: file.mimeType,
+            }, downloadTarget);
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            realParent.postMessage({
+              type: 'openExternal',
+              href,
+            }, '*');
+          }
+        };
+        window.addEventListener('click', onLinkClick);
+
+        // HACK: a click on an <a download> or blob: link that is not in the document, or a dispatched click that does not bubble, never reaches the window
+        // listener, so the link gets a listener of its own while its click() or dispatchEvent() runs, after the artifact's. Change with app/page.tsx.
+        const RealAnchor = window.HTMLAnchorElement;
+        const RealMouseEvent = window.MouseEvent;
+        const anchorProto = RealAnchor?.prototype;
+        const superProto = anchorProto && Object.getPrototypeOf(anchorProto);
+        if (typeof RealAnchor === 'function' && typeof RealMouseEvent === 'function' && typeof superProto?.click === 'function' && typeof superProto?.dispatchEvent === 'function') {
+          const onMissedClick = (event) => {
+            if (!event.defaultPrevented) onLinkClick(event);
+          };
+          // A click that the artifact stops on its way up, or one in a shadow root, is missed too, and the browser drops that download without a word.
+          // An input, label or summary inside the link takes the click. The wait lets the artifact cancel it first.
+          window.addEventListener('click', (event) => {
+            const pressed = event.composedPath().find((el) => ['a', 'input', 'label', 'summary'].includes(el.localName));
+            if (pressed instanceof RealAnchor && !pressed.isContentEditable && event instanceof RealMouseEvent && event.cancelable) setTimeout(() => {
+              if (!event.defaultPrevented && pressed.matches('[download][href^="blob:"]')) followLink(pressed.href, pressed.download);
+            });
+          }, true);
+          // Links whose click() or dispatchEvent() is running, so a call made during it leaves the outer call's listener in place.
+          const listening = new WeakSet();
+          const callHearingMissed = (anchor, bubbles, call) => {
+            if (!(anchor instanceof RealAnchor) || !anchor.matches('[download], [href^="blob:"]') || (anchor.isConnected && bubbles) || listening.has(anchor)) {
+              return call();
+            }
+            listening.add(anchor);
+            anchor.addEventListener('click', onMissedClick);
+            try {
+              return call();
+            } finally {
+              listening.delete(anchor);
+              anchor.removeEventListener('click', onMissedClick);
+            }
+          };
+          anchorProto.click = function () {
+            return callHearingMissed(this, true, () => superProto.click.call(this));
+          };
+          anchorProto.dispatchEvent = function (event) {
+            const call = () => superProto.dispatchEvent.call(this, event);
+            return event instanceof RealMouseEvent && event.type === 'click' ? callHearingMissed(this, event.bubbles, call) : call();
+          };
+        }
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          realParent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+        const { failedLoadText, forwardConsole } = (() => {
+          function failedLoadText(r){try{const t=r;if(t.isTrusted!==!0||t.type!=="error")return;const e=t.target,i=e.complete===!1||e.naturalWidth>0||e.error===null;if(e.nodeType!==1||i)return;const n=e.currentSrc!==e.src&&e.currentSrc||e.getAttribute("src")||e.getAttribute("href");return n?`Couldn\u2019t load ${n.length>200?n.slice(0,100)+"\u2026"+n.slice(-100):n}`:void 0}catch{return}}function forwardConsole(r,t){const e=String,i=o=>{try{return failedLoadText(o)??e(o??"")}catch{return"[object Object]"}},n=[["log",""],["error","Error: "],["warn","Warning: "]];for(const[o,s]of n){const u=r[o];r[o]=(...c)=>{u.apply(r,c),t(s+c.map(i).join(" "))}}}
+          return { failedLoadText, forwardConsole };
+        })();
+        // Only for a page that still shows nothing a second later: one that draws usually works on after a refused sound or a failed side call.
+        // A frame hidden behind the code view has no height, so a full-window canvas there would read as empty.
+        window.addEventListener('unhandledrejection', (event) => {
+          // Read now: within the second, the page can point the same element at another file.
+          const failedLoad = failedLoadText(event.reason);
+          setTimeout(() => {
+            if (event.defaultPrevented || document.readyState === 'loading' || !window.innerHeight) return;
+            for (const el of document.querySelectorAll('body *')) {
+              if (el.getBoundingClientRect().height > 0) return;
+            }
+            if (document.body?.innerText.trim()) return;
+            realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + (event.reason?.message || failedLoad || event.reason) }, '*');
+          }, 1000);
+        });
+
+        try {
+          (() => {
+            const u=URL;function guardAgainstLeaving(t,d,g){const{navigation:n}=t;if(t===t.top||!(n instanceof t.EventTarget&&"currentEntry"in n))return()=>{};const{document:o,navigator:s}=t,i="userAgentData"in s,v=i?/^about:/:/^(?!https?:|data:|blob:)/,c=a=>{const{canIntercept:f,destination:l,downloadRequest:h}=a;if(a.defaultPrevented||!a.cancelable||f||h!==null||v.test(l.url)||(a.preventDefault(),!o.hasFocus()||!i&&o.activeElement?.matches(":read-write")))return;const e=new u(l.url),r=new u(o.baseURI);e.protocol==="blob:"||e.origin!==r.origin?s.userActivation?.isActive!==!1&&d(e.href):i&&e.hash&&e.pathname+e.search===r.pathname+r.search&&g?.(e.hash.slice(1))};return n.addEventListener("navigate",c),()=>n.removeEventListener("navigate",c)}
+            guardAgainstLeaving(window, (href) => followLink(href, ""), (fragment) => {
+              if (false) moveAddress(fragment);
+              scrollToFragment(fragment, document.activeElement ?? document.documentElement);
+            });
+          })();
+        } catch (e) {}
+
+        try {
+          if (false) (() => {
+            const U=/^(text|search|url|tel|email|password|number|date|month|week|time|datetime-local)$/;function sendSubmitEvents(o){const{document:d,SubmitEvent:w}=o,{apply:x,get:m,getPrototypeOf:A}=Reflect,{stringify:K}=JSON,{max:D}=Math,I=String,r=o.HTMLFormElement.prototype,C=o.Document.prototype,L=m(r,"requestSubmit");let M=!L;const u=d.createElement("form");if(u.addEventListener("submit",t=>{M=!0,t.preventDefault(),t.stopPropagation()}),d.documentElement.append(u),u.requestSubmit?.(),u.remove(),M)return;const v=o.setTimeout.bind(o),R=o.clearTimeout.bind(o),c=(t,e)=>m(r,e,t),p=new WeakSet,k=t=>/^(submit|image)$/.test(t.type),E=(t,e)=>{if(p.has(t)||!c(t,"isConnected"))return;const n=C.hasFocus.call(d)?"reportValidity":"checkValidity";p.add(t);const s=(c(t,"noValidate")||e?.formNoValidate||r[n].call(t))&&r.dispatchEvent.call(t,new w("submit",{bubbles:!0,cancelable:!0,submitter:e}));p.delete(t),s&&(e?.formMethod||c(t,"method"))==="dialog"&&r.closest.call(t,"dialog")?.close(e?.getAttribute("value")??void 0)},f=t=>t.composedPath().find(e=>e.tagName==="BUTTON"||e.tagName==="INPUT");let T=0,H=0;const S=t=>{T+=t.filter(({target:e,attributeName:n,oldValue:s})=>!n||r.getAttribute.call(e,n)!==s).length},b=new o.MutationObserver(S),g=t=>{S(b.takeRecords());const e=[...c(t,"elements")];return K([T,e.map(n=>[n.checked,I(n.value)])])},N=(t,e)=>{for(const n of[d,t.getRootNode()])b.observe(n,{subtree:!0,childList:!0,attributeOldValue:!0,characterData:!0});return R(H),H=v(()=>b.disconnect(),1e3),g(e)},h=()=>{T++};let y;const O=t=>{const e=f(t);y=t.type==="keydown"&&t.key==="Enter"&&e?.form?N(e,e.form):void 0},F=new WeakMap,V=t=>{const e=f(t);if(e?.form){const n=N(e,e.form);F.set(e,t.isTrusted&&!t.detail&&y||n)}},P=new WeakSet,B=o.EventTarget.prototype,_=Object.freeze({__proto__:null,apply(t,e,n){x(t,e,n),e&&n[0]==="click"&&P.add(e)}});B.addEventListener=new Proxy(m(B,"addEventListener"),_);const q=(t,e)=>{const n=t.composedPath(),s=D(n.indexOf(e.form),n.indexOf(e)+1),l=e.hasAttribute("type");return n.slice(0,s).some(i=>i.onclick||!l&&P.has(i))},W=Object.entries({click:V,copy:h,DOMActivate:t=>{const e=f(t);t.isTrusted&&e?.form&&k(e)&&!e.matches(":disabled")&&!q(t,e)&&g(e.form)===F.get(e)&&E(e.form,e)},keydown:O,keypress:t=>{const e=t.composedPath()[0],{form:n}=e,s=a=>a.tagName==="INPUT"&&U.test(a.type);if(!t.isTrusted||t.key!=="Enter"||!n||!s(e))return;const l=e.getRootNode(),i=[...c(n,"elements"),...A(l).querySelectorAll.call(l,"input[type=image]")].filter(a=>a.form===n);if(i.filter(s).length===1&&!i.some(k)){const a=y;v(()=>{!t.defaultPrevented&&g(n)===a&&E(n,null)})}},keyup:O,focusin:h,submit:h});for(const[t,e]of W)o.addEventListener(t,e,!0);r.requestSubmit=function(t){L.call(this,t),E(this,t??null)}}
+            sendSubmitEvents(window);
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const m=1e3,b=Reflect.apply;function lacksWebgl(e,l=Object.getOwnPropertyDescriptor(e.HTMLCanvasElement.prototype,"getContext")?.value){if(typeof e.WebGLRenderingContext!="function")return!0;if(typeof l!="function")return!1;const u=e.document.createElement("canvas"),o=b(l,u,["webgl"])??b(l,u,["experimental-webgl"]);return o instanceof e.WebGLRenderingContext&&o.getExtension("WEBGL_lose_context")?.loseContext(),o===null}function watchWebgl(e,l){const u=e.setTimeout.bind(e),o=e.HTMLCanvasElement.prototype,i=Object.getOwnPropertyDescriptor(o,"getContext"),f=i?.value;if(!i||typeof f!="function")return()=>{};let s=!1,d=!1,p=!1,c=null;const g=new WeakSet,h=new WeakSet,C=t=>{const{width:n,height:r}=t.getBoundingClientRect();return t.isConnected&&t.ownerDocument===e.document&&n>0&&r>0},a=()=>{d||(d=p)},L=(t,n,r)=>{if(n!=="webgl"&&n!=="webgl2"&&n!=="experimental-webgl"){r&&h.add(t);return}if(r){c=!0;return}s||g.has(t)||(c??(c=!lacksWebgl(e,f)),!c&&(g.add(t),e.addEventListener("error",a),e.addEventListener("unhandledrejection",a),p=!0,u(()=>{p=!1},0),u(()=>{!s&&!h.has(t)&&(d||C(t))&&(s=!0,l())},1e3)))};return Object.defineProperty(o,"getContext",{...i,value:function(...n){const r=b(f,this,n);try{L(this,n[0],r!==null)}catch{}return r}}),()=>{s=!0,e.removeEventListener("error",a),e.removeEventListener("unhandledrejection",a),Object.defineProperty(o,"getContext",i)}}
+            watchWebgl(window, () => realParent.postMessage({ type: 'webglUnavailable' }, '*'));
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const H=Reflect.apply,x=/^(pointer|mouse)(down|up)$|^touch(start|end)$|^click$/,R=500;function gateFocus(t,M){const o=t.document,a=o.hasFocus.bind(o),m=t.setTimeout.bind(t),g=t.queueMicrotask.bind(t),y=t.performance.now.bind(t.performance),L=t.Element;let l=null,i={},E=null,f=!1,d=!1,p=0;const r=(e,n)=>{const s=e,b=s[n];return s[n]=function(...v){const k=t.event;if(a()||y()<p||k?.isTrusted&&x.test(k.type)){H(b,this,v);return}E=o.activeElement,this instanceof L?(this===l||!f)&&(i={...this===l&&i,[n]:v},l=this,f=!0,g(()=>f=!1)):l??(l=o.body),d||(d=!0,M())},()=>{s[n]=b}},S=[r(t,"focus"),r(t.HTMLElement.prototype,"focus"),r(t.SVGElement.prototype,"focus"),r(t.HTMLInputElement.prototype,"select"),r(t.HTMLTextAreaElement.prototype,"select")];let u=null;const T=()=>{const e=u;if(u=null,!a())return;const n=l,s=i;l=null,i={},(o.activeElement===o.body||e===null&&o.activeElement===E)&&o.getSelection()?.isCollapsed!==!1&&(e===null||e==="mouse")&&(n?.localName==="iframe"&&n.blur(),n?.focus({...s.focus?.[0],...e!==null&&{preventScroll:!0}}),s.select&&n?.select())},h=new AbortController,c=(e,n,s=!1)=>t.addEventListener(e,n,{capture:s,signal:h.signal});c("pointerdown",e=>u=e.pointerType,!0),c("pointercancel",()=>u=null,!0),c("blur",()=>{u=null,p=0});for(const e of["pointerdown","contextmenu"])c(e,n=>{n.isTrusted&&(n.button>0||e==="contextmenu")&&(p=y()+R)},!0);return c("click",e=>{e.isTrusted&&u!==null&&!a()&&t.focus(),m(T,0)},!0),c("focus",()=>{d=!1,m(()=>u??T(),0)},!0),()=>{h.abort(),l=null,S.forEach(e=>e())}}
+            gateFocus(window, () => realParent.postMessage({ type: 'focusRefused' }, '*'));
+          })();
+        } catch (e) {}
+
+        // Last, so that if this throws, everything above is already set up.
+        forwardConsole(window.console, (line) => realParent.postMessage({ type: 'console', message: line }, '*'));
+      })();
+    </script>
+  <style id="claude-scrollbar">@layer claude-scrollbar{*{scrollbar-width:thin}html{scrollbar-color:rgb(128 128 128 / 50%) transparent}}</style><script>
+(function(){"use strict";if(window.__coworkHtmlReviewGuest)return;window.__coworkHtmlReviewGuest=2;var READY_TYPE="__cowork_html_review_ready__";var SEL_CLASS="__cwhr-sel";var CONTEXT_LEN=32;var EXACT_CAP=1000;var port=null;var mode=false;var chordLive=false;var pins=[];var quotes=[];var quoteRanges=Object.create(null);var hoverEl=null;var selected=null;var hasTextSel=false;var rafPending=false;var _MessageChannel=window.MessageChannel;var _topPost=window.top.postMessage.bind(window.top);var _frame=window.frameElement;function scaled(px){return _frame&&_frame.offsetWidth?px*_frame.getBoundingClientRect().width/ _frame.offsetWidth:px;}function scaledBox(r){var k=scaled(1);return{x:r.left*k,y:r.top*k,w:r.width*k,h:r.height*k};}function visibleText(el){var t=typeof el.innerText==="string"?el.innerText:(el.textContent||"");return t.replace(/\s+/g," ").trim();}var BUBBLE_CURSOR= "url(\"data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'24'%20height%3D'24'%20viewBox%3D'0%200%2024%2024'%3E%3Cpath%20d%3D'M12%20.5h0A11.5%2011.5%200%200%201%2023.5%2012v0A11.5%2011.5%200%200%201%2012%2023.5H2.5a2%202%200%200%201-2-2V12A11.5%2011.5%200%200%201%2012%20.5Z'%20fill%3D'%23fff'%20stroke%3D'rgba(0%2C0%2C0%2C0.22)'%20stroke-width%3D'1'%2F%3E%3C%2Fsvg%3E\") 1 23, url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACjklEQVR4AbRWS2gaURR9TGpiFTUEWpKQkA+EruqizWcRSBRT/G8KKpXiyo0ra1fVNiDFLmypFUo3iht/iO4Uay1FGwtFECl1p6KWLly4CGqrSMTY+wRFQ7WhGYd7Zu697845b+7M8B6BJh+UxcXFG3a7XeTxeHQAC+C12+1+ZLPZhHgMbp8FjLWxAkaj8U48Hg8lEomfIpEoLBaLLTKZTAd4LJFI3kD8HsZ+xGKxoMFgYI9T+JvAtUAg8FylUn3hcDj8ra0t6vLyMmKxWIhCofSAfZyDMRqXy+Wr1eqvPp/vKYjMAEZsRMDpdN6MRCKf+Xz+8cbGBm2kckIAtXShUGgKh8Mnfr9/Ybh0IKDT6a4vLS19EggE+wwGY7jmUj6TyUTQyv35+fmP0MbBexkISKVS+97e3u1LsU0oAo67Go3G1i/pCZjN5t3Nzc0H/zPzPlH/ip8EWvbQYrHs4hwWmN3e3n62traGfZy7MtbX12fYbPYTIKIQOzs7C6urq/cgINVWVlaO4EtjEXq9nken06mksgMZtJthtVp5xNzcHBsEIEWu0Wg0RKVS2USz2WTigFx6hPCkMTfRarXgB6WQzd/j63Q6bdK+nB7j0KnRaCCCIMpTE4D2oEql8m1qAvV6/VSr1U5PIJvN+qFjv6fyBIVC4ZfD4XgJAmekC9RqNZROp1+FQqESCCDSBWCVO1EoFC8wOQZpAnjm0Wj0O/xX94H4HNAzotvtNnreFU6lUgllMplAMpnclcvlp8NURC6Xi8BLGc5N9NvtNqpWq6hcLqN8Pn8OLUkAMe/g4EAOG4WzizcTJpPpA6zFIpfL9Ra2I45/IRgM2lKp1LtisXjs9XpvHR4eHimVythF4n78BwAA//8r8OPFAAAABklEQVQDAPCY8Oae0TJxAAAAAElFTkSuQmCC\") 1 23, default";function injectStyle(){var style=document.createElement("style");var ANY=":not(#__cwhr_)";var MODE="html[data-cwhr-mode]";var COMPOSING=MODE+"[data-cwhr-composing]";style.textContent="."+SEL_CLASS+"{outline:1px solid hsl(40 70% 40%) !important;outline-offset:0;}"+MODE+ANY+","+MODE+" "+ANY+"{cursor:"+BUBBLE_CURSOR+" !important;}"+COMPOSING+ANY+","+COMPOSING+" "+ANY+"{cursor:default !important;}";(document.head||document.documentElement).appendChild(style);}function isUnique(sel){try{return document.querySelectorAll(sel).length===1;}catch(e){return false;}}function hasInvisibles(s){for(var i=0;i<s.length;i++){var c=s.codePointAt(i);if(c>0xffff)i++;if(c<=0x1f||c===0x061c||c===0x070f||c===0xad||(c>=0x7f&&c<=0x9f)||c===0x115f||c===0x1160||c===0x180e||(c>=0x200b&&c<=0x200f)||(c>=0x202a&&c<=0x202e)||(c>=0x2060&&c<=0x2064)||(c>=0x2066&&c<=0x2069)||c===0x3164||c===0xfeff||(c>=0xfff9&&c<=0xfffb)||c===0xffa0||(c>=0xe0000&&c<=0xe007f)){return true;}}return false;}function escapeAttr(v){return String(v).replace(/\\/g,"\\\\").replace(/"/g,'\\"');}function selectorFor(el){if(el.id&&!hasInvisibles(el.id)&&isUnique("#"+CSS.escape(el.id))){return"#"+CSS.escape(el.id);}for(var i=0;i<el.attributes.length;i++){var attr=el.attributes[i];if(attr.name.indexOf("data-")===0&&attr.value&&!hasInvisibles(attr.value)){var dataSel="["+attr.name+'="'+escapeAttr(attr.value)+'"]';if(isUnique(dataSel))return dataSel;}}var parts=[];var cur=el;while(cur&&cur!==document.body&&cur.nodeType===1&&parts.length<10){var sel=cur.tagName.toLowerCase();var parent=cur.parentElement;if(parent){var sameTag=[];for(var c=0;c<parent.children.length;c++){if(parent.children[c].tagName===cur.tagName)sameTag.push(parent.children[c]);}if(sameTag.length>1){sel+=":nth-of-type("+(sameTag.indexOf(cur)+1)+")";}}parts.unshift(sel);if(parent&&parent.id&&!hasInvisibles(parent.id)&&isUnique("#"+CSS.escape(parent.id))){parts.unshift("#"+CSS.escape(parent.id));return parts.join(" > ");}cur=parent;}if(cur===document.body){parts.unshift("body");return parts.join(" > ");}return":not(*)";}function descriptorFor(el){var tag="<"+el.tagName.toLowerCase()+">";var idPart=el.id?" #"+el.id:"";var text=visibleText(el).slice(0,60);var textPart=text?' "'+text+'"':"";var section=el.parentElement;while(section&&(!section.id||section.id.indexOf("artifacts-component-root")===0)){section=section.parentElement;}var sectionPart=section&&section.id?" in #"+section.id:"";return(tag+idPart+textPart+sectionPart).slice(0,400);}function textOffset(node,offset){var body=document.body;if(!body)return-1;try{var pre=document.createRange();pre.selectNodeContents(body);pre.setEnd(node,offset);return pre.toString().length;}catch(e){return-1;}}function rangeForOffsets(start,end){var body=document.body;if(!body)return null;var walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT);var acc=0;var range=document.createRange();var haveStart=false;var t;while((t=walker.nextNode())){var next=acc+t.length;if(!haveStart&&start<next){range.setStart(t,start-acc);haveStart=true;}if(haveStart&&end<=next){range.setEnd(t,end-acc);return range;}acc=next;}return null;}function locateQuote(text,q){var ex=q.exact;if(!ex)return null;var hint=q.startOffset>=0?q.startOffset:0;if(text.slice(hint,hint+ex.length)===ex){return{start:hint,end:hint+ex.length};}var best=-1;var bestScore=-1;var bestDist=Infinity;var scanned=0;for(var idx=text.indexOf(ex);idx!==-1&&++scanned<=1000;idx=text.indexOf(ex,idx+1)){var before=text.slice(Math.max(0,idx-CONTEXT_LEN),idx);var after=text.slice(idx+ex.length,idx+ex.length+CONTEXT_LEN);var sc=0;for(var i=1;i<=q.prefix.length&&i<=before.length;i++){if(q.prefix[q.prefix.length-i]!==before[before.length-i])break;sc++;}for(var j=0;j<q.suffix.length&&j<after.length;j++){if(q.suffix[j]!==after[j])break;sc++;}var dist=Math.abs(idx-hint);if(sc>bestScore||(sc===bestScore&&dist<bestDist)){best=idx;bestScore=sc;bestDist=dist;}}return best===-1?null:{start:best,end:best+ex.length};}function collectLineRects(range,cap){var out=[];var rects=range.getClientRects();for(var i=0;i<rects.length&&out.length<cap;i++){var r=rects[i];if(r.width>0&&r.height>0){out.push(scaledBox(r));}}return out;}function reportTextSel(full){if(!port)return;var sel=window.getSelection();var r=sel&&!sel.isCollapsed&&sel.rangeCount>0?sel.getRangeAt(0):null;if(!r||!document.body||!document.body.contains(r.commonAncestorContainer)){if(hasTextSel){hasTextSel=false;port.postMessage({type:"textClear"});}return;}hasTextSel=true;var br=r.getBoundingClientRect();var msg={type:"textCapture",rect:scaledBox(br),lineRects:collectLineRects(r,80),};if(full){var live=document.body.textContent||"";var so=textOffset(r.startContainer,r.startOffset);var eo=textOffset(r.endContainer,r.endOffset);if(so<0||eo<0||eo<=so){hasTextSel=false;port.postMessage({type:"textClear"});return;}var capped=Math.min(eo,so+EXACT_CAP);if(capped<eo){var hc=live.charCodeAt(capped-1);if(hc>=0xd800&&hc<=0xdbff)capped--;}if(capped<=so){port.postMessage(msg);return;}var pStart=Math.max(0,so-CONTEXT_LEN);var pc=live.charCodeAt(pStart);if(pc>=0xdc00&&pc<=0xdfff)pStart++;var sEnd=Math.min(live.length,capped+CONTEXT_LEN);if(sEnd<live.length){var sc=live.charCodeAt(sEnd-1);if(sc>=0xd800&&sc<=0xdbff)sEnd--;}msg.exact=live.slice(so,capped);msg.prefix=live.slice(pStart,so);msg.suffix=live.slice(capped,sEnd);msg.startOffset=so;msg.endOffset=capped;}port.postMessage(msg);}function clearSelection(){if(selected){selected.classList.remove(SEL_CLASS);selected=null;}}var cursorPending=false;var cursorX=-1;var cursorY=-1;function flushCursor(){cursorPending=false;if(!port)return;var hover=null;if(hoverEl&&hoverEl.nodeType===1&&hoverEl!==document.body&&hoverEl!==document.documentElement){var r=hoverEl.getBoundingClientRect();if(r.width>0||r.height>0){hover=scaledBox(r);}}port.postMessage({type:"cursor",x:scaled(cursorX),y:scaled(cursorY),hover:hover});}function scheduleCursor(){if(!cursorPending){cursorPending=true;requestAnimationFrame(flushCursor);}}function onMouseMove(ev){if(!mode||!port)return;var de=document.documentElement;if(ev.clientX>=de.clientWidth||ev.clientY>=de.clientHeight){cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();return;}cursorX=ev.clientX;cursorY=ev.clientY;hoverEl=ev.target;scheduleCursor();}function onMouseLeave(){if(!mode||!port)return;cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();}function onClick(ev){if(!port)return;if(!mode){var s=window.getSelection();if(!s||s.isCollapsed)port.postMessage({type:"clickAway"});return;}ev.preventDefault();ev.stopImmediatePropagation();var el=ev.target;if(!el||el.nodeType!==1||el===document.documentElement)return;if(el===document.body&&el.firstElementChild){}clearSelection();selected=el;el.classList.add(SEL_CLASS);var rect=el.getBoundingClientRect();var pinX=rect.width>0?(ev.clientX-rect.left)/ rect.width:0.5;var pinY=rect.height>0?(ev.clientY-rect.top)/ rect.height:0.5;port.postMessage({type:"capture",selector:selectorFor(el).slice(0,1000),textHint:visibleText(el).slice(0,300),descriptor:descriptorFor(el),pinX:Math.min(1,Math.max(0,pinX)),pinY:Math.min(1,Math.max(0,pinY)),clientX:scaled(ev.clientX),clientY:scaled(ev.clientY),rectLeft:scaled(rect.left),rectTop:scaled(rect.top),});}var keyEl=null;var keyAt=-1;function collectBlocks(el,out){for(var c=el.firstElementChild;c&&out.length<2000;c=c.nextElementSibling){var drawn=c.getClientRects().length>0;var own=/^(tr|img|svg|canvas|video|iframe|input|select|textarea|button|pre)$/i.test(c.tagName);for(var n=c.firstChild;n&&!own;n=n.nextSibling)own=n.nodeType===3&&/\S/.test(n.data);if(drawn&&own)out.push(c);var inner=!own||c.querySelector("p,h1,h2,h3,h4,h5,h6,li")?c:null;if(inner&&(drawn||getComputedStyle(c).display==="contents"))collectBlocks(inner,out);}return out;}function step(by){if(!mode||by===null)return onMouseLeave();var blocks=collectBlocks(document.body,[]);var i=blocks.indexOf(keyEl);if(i<0&&keyEl)i=keyAt;if(i<0)i=blocks.findIndex(function(b){return b.getBoundingClientRect().top>=0;});else i+=by;i=Math.max(0,Math.min(blocks.length-1,i));keyEl=hoverEl=blocks[i]||null;keyAt=i;if(!keyEl)return;keyEl.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});cursorX=cursorY=0;scheduleCursor();var tag=keyEl.tagName.toLowerCase();var label=keyEl.getAttribute("aria-label");var drawn=tag==="svg"||tag==="canvas"||keyEl.getAttribute("role")==="img";var text=(drawn&&label)||visibleText(keyEl)||keyEl.getAttribute("alt")||label||"";port.postMessage({type:"block",text:text.slice(0,300),tag:tag,index:i,count:blocks.length});}function pick(){if(!mode||!keyEl||!keyEl.isConnected)return;var r=keyEl.getBoundingClientRect();var nothing=function(){};onClick({target:keyEl,clientX:Math.max(0,r.left)+Math.min(12,r.width/ 2),clientY:Math.max(0,r.top)+Math.min(12,r.height/ 2),preventDefault:nothing,stopImmediatePropagation:nothing,});}function reportRects(){rafPending=false;if(!port)return;if(selected){var sr=scaledBox(selected.getBoundingClientRect());port.postMessage({type:"selRect",left:sr.x,top:sr.y,w:sr.w,h:sr.h,found:(sr.w>0||sr.h>0)&&document.documentElement.contains(selected),});}var rects=[];for(var i=0;i<pins.length;i++){var p=pins[i];var el=null;try{el=document.querySelector(p.selector);}catch(e){el=null;}if(!el){rects.push({id:p.id,x:0,y:0,found:false});continue;}var r=el.getBoundingClientRect();if(r.width===0&&r.height===0){rects.push({id:p.id,x:0,y:0,found:false});continue;}rects.push({id:p.id,x:scaled(r.left+p.pinX*r.width),y:scaled(r.top+p.pinY*r.height),found:true,});}var quoteRects=[];if(quotes.length>0){var live=null;for(var qi=0;qi<quotes.length;qi++){var q=quotes[qi];var qr=quoteRanges[q.id];if(qr===undefined){if(live===null){live=(document.body&&document.body.textContent)||"";}var loc=locateQuote(live,q);qr=(loc&&rangeForOffsets(loc.start,loc.end))||null;quoteRanges[q.id]=qr;}var qlr=qr?collectLineRects(qr,80):[];quoteRects.push(qlr.length>0?{id:q.id,found:true,lineRects:qlr}:{id:q.id,found:false,lineRects:[]});}}sentScrollY=window.scrollY||0;port.postMessage({type:"rects",rects:rects,quoteRects:quoteRects,scrollY:sentScrollY,});}function scheduleRects(){if(rafPending)return;rafPending=true;var done=false;function run(){if(done)return;done=true;reportRects();}requestAnimationFrame(run);setTimeout(run,150);}var sentScrollY=0;function scheduleAnchoredRects(){if(selected||pins.length>0||quotes.length>0)scheduleRects();}function setMode(on){mode=!!on;document.documentElement.toggleAttribute("data-cwhr-mode",mode);if(!mode){hoverEl=keyEl=null;clearSelection();}}function setComposing(open){document.documentElement.toggleAttribute("data-cwhr-composing",!!open);}function onPortMessage(ev){var data=ev.data;if(!data)return;if(data.type==="mode")setMode(data.on);else if(data.type==="composing")setComposing(data.open);else if(data.type==="chordLive")chordLive=!!data.on;else if(data.type==="step")step(data.by);else if(data.type==="pick")pick();else if(data.type==="pins"){pins=Array.isArray(data.pins)?data.pins:[];scheduleRects();}else if(data.type==="quotes"){quotes=Array.isArray(data.quotes)?data.quotes:[];quoteRanges=Object.create(null);scheduleRects();}else if(data.type==="clearSelection"){clearSelection();}else if(data.type==="clearTextSel"){var ts=window.getSelection();if(ts)ts.removeAllRanges();hasTextSel=false;}else if(data.type==="restoreScroll"){var ry=Number(data.y);if(isFinite(ry)&&ry>0){window.scrollTo(0,ry);window.addEventListener("load",function(){window.scrollTo(0,ry);});}}}function start(){injectStyle();var channel=new _MessageChannel();port=channel.port1;port.onmessage=onPortMessage;_topPost({type:READY_TYPE,token:"bd5f48bf-8393-4248-a171-2204186d5df5"},"*",[channel.port2]);document.addEventListener("mousemove",onMouseMove,true);document.documentElement.addEventListener("mouseleave",onMouseLeave);document.addEventListener("click",onClick,true);function onSelCommit(){reportTextSel(true);}document.addEventListener("mouseup",onSelCommit,true);document.addEventListener("keyup",onSelCommit,true);document.addEventListener("selectionchange",function(){var s=window.getSelection();if(hasTextSel&&(!s||s.isCollapsed))reportTextSel(false);});document.addEventListener("keydown",function(ev){if(ev.key==="Escape"&&port)port.postMessage({type:"dismiss"});if(chordLive&&port&&ev.altKey){var t=ev.composedPath?ev.composedPath()[0]:ev.target;var editable=!!t&&(t.isContentEditable===true||t.tagName==="INPUT"||t.tagName==="TEXTAREA"||t.tagName==="SELECT");if(!editable&&ev.code==="KeyC"&&!ev.metaKey&&!ev.ctrlKey&&!ev.shiftKey)ev.preventDefault();if(!ev.repeat){port.postMessage({type:"chord",key:ev.key,code:ev.code,meta:ev.metaKey,ctrl:ev.ctrlKey,shift:ev.shiftKey,composing:ev.isComposing===true,editable:editable,});}}},true);var textSelPending=false;function scheduleTextSel(){if(textSelPending)return;textSelPending=true;requestAnimationFrame(function(){textSelPending=false;reportTextSel(false);});}function onLayoutChange(){scheduleRects();if(mode&&hoverEl)scheduleCursor();if(hasTextSel)scheduleTextSel();}window.addEventListener("scroll",onLayoutChange,true);window.addEventListener("resize",onLayoutChange);var observer=new MutationObserver(function(){quoteRanges=Object.create(null);scheduleAnchoredRects();if(hasTextSel)scheduleTextSel();});function observe(){if(document.body)observer.observe(document.body,{childList:true,subtree:true});}if(document.body)observe();else document.addEventListener("DOMContentLoaded",observe);setInterval(function(){if((window.scrollY||0)!==sentScrollY)scheduleRects();else scheduleAnchoredRects();},2000);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",start);}else{start();}})();
+</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>الشكاوى والاقتراحات</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+<link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700;800&amp;family=Cairo:wght@400;600;700;800&amp;family=IBM+Plex+Sans+Arabic:wght@400;500;700&amp;family=Almarai:wght@400;700;800&amp;display=swap" rel="stylesheet">
+<script id="cfg" type="application/json">{"admin":false,"title":"برنامج حافظ ","sub":"للشكاوى والإقتراحات ","btn":"إرسال","done":"وصلتنا رسالتك، شكراً لك! بنتواصل معك قريب.","primary":"#003d07","bg":"#00381c","shape":"dots","radius":15,"font":"Almarai","options":["شكوى","اقتراح"],"formId":"1FAIpQLSdw9lT7mDpeqndV7pXvSyBmAEml9wGHe_SJbCjCvw64QI8xgA","entries":{"type":"1054525652","title":"988088012","msg":"810679385","name":"1063548769","phone":"2104547670"}}</script>
+<style>
+:root{--p:#0f7b6c;--bg:#f3efe6;--r:18px;--f:'Tajawal';--ink:#1d2321;--mut:#6b7570;--line:#e3ded3}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{min-height:100vh;background:var(--bg);color:var(--ink);font:16px/1.6 var(--f),system-ui,sans-serif;overflow-x:clip;transition:background .3s}
+#bgart{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none}
+main{position:relative;z-index:1;display:grid;place-items:center;min-height:100vh;padding:40px 16px}
+.card{width:100%;max-width:560px;background:#fff;border-radius:var(--r);box-shadow:0 24px 60px -24px rgb(0 0 0/.3),0 2px 6px rgb(0 0 0/.05);overflow:hidden}
+.head{background:var(--p);color:#fff;padding:28px 28px 24px;position:relative;overflow:hidden}
+.head .d1,.head .d2{position:absolute;border-radius:50%;background:rgb(255 255 255/.12)}
+.head .d1{width:160px;height:160px;left:-50px;top:-60px}.head .d2{width:70px;height:70px;left:70px;bottom:-30px}
+.head .ic{width:46px;height:46px;border-radius:14px;background:rgb(255 255 255/.18);display:grid;place-items:center;position:relative}
+.head h1{margin:12px 0 2px;font-size:30px;line-height:1.15;font-weight:800;position:relative;text-wrap:balance}
+.head p{margin:0;opacity:.92;position:relative}
+.warn{background:#fff6dc;color:#7a5a00;font-size:14px;padding:10px 28px;border-bottom:1px solid #f0e2b0}
+form{padding:24px 28px 30px;display:grid;gap:18px}
+.f label{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-weight:700;margin-bottom:6px;font-size:15px}
+.req{color:var(--p)}
+.cnt{font-weight:400;color:var(--mut);font-size:13px;direction:ltr}
+.cnt.full{color:#c0392b}
+input,select,textarea{width:100%;font:inherit;font-size:16px;padding:12px 14px;border:1.5px solid var(--line);border-radius:calc(var(--r)*.55);background:#fbfaf7;color:var(--ink);transition:border-color .2s,box-shadow .2s}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--p);box-shadow:0 0 0 4px color-mix(in srgb,var(--p) 18%,transparent);background:#fff}
+select{appearance:none;cursor:pointer;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='9'%3E%3Cpath d='M1 1l6 6 6-6' fill='none' stroke='%236b7570' stroke-width='2'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:left 14px center;padding-left:38px}
+textarea{min-height:170px;resize:vertical}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.err{display:none;color:#c0392b;font-size:13px;margin-top:4px}
+.bad .err{display:block}.bad input,.bad select,.bad textarea{border-color:#c0392b}
+.send{font:inherit;font-weight:800;font-size:17px;background:var(--p);color:#fff;border:0;border-radius:calc(var(--r)*.55);padding:14px;min-height:50px;cursor:pointer;transition:transform .15s,filter .2s;margin-top:4px}
+.send:hover{filter:brightness(1.08)}.send:active{transform:scale(.98)}.send:disabled{opacity:.6;cursor:wait}
+.send:focus-visible{outline:3px solid color-mix(in srgb,var(--p) 40%,transparent);outline-offset:3px}
+.done{display:none;text-align:center;padding:44px 28px 40px}
+.done .ok{width:72px;height:72px;margin:0 auto 14px;border-radius:50%;background:color-mix(in srgb,var(--p) 14%,#fff);display:grid;place-items:center}
+.done h2{margin:0 0 6px;font-size:22px}.done p{margin:0 0 20px;color:var(--mut)}
+.ghost{font:inherit;font-weight:700;background:none;border:1.5px solid var(--p);color:var(--p);border-radius:calc(var(--r)*.55);padding:10px 20px;cursor:pointer}
+.ferr{color:#c0392b;font-size:14px;text-align:center;display:none}
+@media(max-width:520px){.row2{grid-template-columns:1fr}form{padding:20px 18px 24px}.head{padding:24px 18px 20px}.head h1{font-size:26px}.warn{padding:10px 18px}}
+
+/* لوحة التحكم */
+#gear{position:fixed;left:18px;bottom:18px;z-index:20;width:54px;height:54px;border-radius:50%;border:0;background:#1d2321;color:#fff;cursor:pointer;box-shadow:0 8px 24px rgb(0 0 0/.3);display:grid;place-items:center}
+#panel{position:fixed;top:0;left:0;bottom:0;width:min(360px,100%);z-index:30;background:#fff;color:#1d2321;font-family:'Tajawal',system-ui,sans-serif;box-shadow:8px 0 40px rgb(0 0 0/.2);transform:translateX(-105%);transition:transform .3s;display:flex;flex-direction:column}
+#panel.open{transform:none}
+.ph{display:flex;justify-content:space-between;align-items:center;padding:16px 18px;border-bottom:1px solid #eee}
+.ph b{font-size:19px}
+.x{background:#f1f1f1;border:0;width:38px;height:38px;border-radius:10px;font-size:20px;cursor:pointer}
+.tabs{display:flex;gap:6px;padding:10px 18px 0}
+.tabs button{flex:1;font:inherit;font-weight:700;padding:9px;border:0;border-radius:10px;background:#f2f2f0;cursor:pointer}
+.tabs button.on{background:#1d2321;color:#fff}
+.pb{flex:1;overflow-y:auto;padding:14px 18px 18px}
+.pb section{display:none}.pb section.on{display:block}
+.pg{margin-bottom:16px}
+.pg>span{display:block;font-weight:700;font-size:14px;margin-bottom:6px}
+.pg input[type=text],.pg textarea,.pg select{font-size:15px;padding:9px 11px;border-radius:10px;background:#fafafa}
+.pg textarea{min-height:70px}
+.sw{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.sw button{width:32px;height:32px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px #ccc;cursor:pointer}
+.sw input[type=color]{width:40px;height:34px;padding:0;border:0;background:none;cursor:pointer}
+.shp{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.shp button{font:inherit;font-size:14px;padding:9px 4px;border-radius:10px;border:1.5px solid #ddd;background:#fff;cursor:pointer}
+.shp button.on{border-color:#1d2321;background:#1d2321;color:#fff}
+input[type=range]{width:100%;accent-color:#1d2321;padding:0;border:0;background:none}
+.ids{display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:center;font-size:14px}
+.ids input{font-size:14px;padding:7px 9px;direction:ltr;border-radius:8px}
+.note{font-size:13px;color:#666;line-height:1.7;background:#f7f7f5;border-radius:10px;padding:10px 12px}
+.note ol{margin:4px 0 0;padding-inline-start:18px}
+.st{font-size:13px;margin-top:6px}.st.g{color:#0f7b6c}.st.b{color:#c0392b}
+.pf{display:grid;gap:8px;padding:14px 18px;border-top:1px solid #eee}
+.pf button{font:inherit;font-weight:700;padding:11px;border-radius:10px;cursor:pointer;border:0}
+.b1{background:#1d2321;color:#fff}.b2{background:#f1f1f1}.b3{background:none;color:#c0392b;font-size:14px}
+.toast{position:fixed;bottom:84px;left:18px;z-index:40;background:#1d2321;color:#fff;padding:10px 16px;border-radius:10px;font-family:'Tajawal',sans-serif;opacity:0;transition:opacity .3s;pointer-events:none}
+.toast.on{opacity:1}
+/* حركة خلفية المزرعة */
+#bgart .spin{animation:spin 7s linear infinite;transform-box:fill-box;transform-origin:center}
+#bgart .slow{animation-duration:50s}
+#bgart .sway{animation:sway 3.2s ease-in-out infinite alternate;transform-box:fill-box;transform-origin:50% 100%}
+#bgart .sway2{animation:sway2 4s ease-in-out infinite alternate;transform-box:fill-box;transform-origin:50% 50%}
+#bgart .swing{animation:swing 2.6s ease-in-out infinite alternate;transform-box:fill-box;transform-origin:50% 0}
+#bgart .drift{animation:drift 80s linear infinite}
+#bgart .fly{animation:fly 30s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes sway{from{transform:rotate(-5deg)}to{transform:rotate(5deg)}}
+@keyframes sway2{from{transform:rotate(-4deg)}to{transform:rotate(4deg)}}
+@keyframes swing{from{transform:rotate(-9deg)}to{transform:rotate(9deg)}}
+@keyframes drift{from{transform:translateX(0)}to{transform:translateX(var(--dx))}}
+@keyframes fly{from{transform:translateX(0)}to{transform:translateX(var(--fx))}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body id="artifacts-component-root-html">
+<svg id="bgart" aria-hidden="true"></svg>
+
+<main>
+  <div class="card">
+    <div class="head">
+      <span class="d1"></span><span class="d2"></span>
+      <div class="ic"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path><path d="M8 9h8M8 13h5"></path></svg></div>
+      <h1 id="tTitle"></h1>
+      <p id="tSub"></p>
+    </div>
+    <div class="warn" id="warn" hidden="">الفورم لسه مو مربوط بـ Google Forms. افتح لوحة التحكم (الزر تحت) وروح لتبويب "الربط".</div>
+
+    <form id="frm" novalidate="">
+      <div class="f" id="w-type">
+        <label for="type"><span>نوع الطلب <span class="req">*</span></span></label>
+        <select id="type"></select>
+        <div class="err">اختر نوع الطلب</div>
+      </div>
+      <div class="f" id="w-title">
+        <label for="title"><span>العنوان <span class="req">*</span></span><span class="cnt" id="c-title">0 / 140</span></label>
+        <input id="title" maxlength="140" autocomplete="off" placeholder="اكتب عنوان مختصر">
+        <div class="err">اكتب العنوان</div>
+      </div>
+      <div class="f" id="w-msg">
+        <label for="msg"><span>الرسالة <span class="req">*</span></span><span class="cnt" id="c-msg">0 / 1000</span></label>
+        <textarea id="msg" maxlength="1000" placeholder="اكتب التفاصيل هنا..."></textarea>
+        <div class="err">اكتب الرسالة</div>
+      </div>
+      <div class="row2">
+        <div class="f" id="w-name">
+          <label for="name"><span>الاسم <span class="cnt">(اختياري)</span></span></label>
+          <input id="name" autocomplete="name" placeholder="اسمك">
+        </div>
+        <div class="f" id="w-phone">
+          <label for="phone"><span>رقم الجوال <span class="cnt">(اختياري)</span></span></label>
+          <input id="phone" inputmode="tel" autocomplete="tel" maxlength="10" placeholder="05xxxxxxxx" dir="ltr" style="text-align:right">
+          <div class="err">الرقم لازم يبدأ بـ 05 ويكون 10 أرقام</div>
+        </div>
+      </div>
+      <div class="ferr" id="ferr"></div>
+      <button class="send" id="send" type="submit"></button>
+    </form>
+
+    <div class="done" id="done">
+      <div class="ok"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="color:var(--p)"><path d="M5 12l5 5L20 7"></path></svg></div>
+      <h2>تم الإرسال</h2>
+      <p id="tDone"></p>
+      <button class="ghost" id="again" type="button">إرسال طلب جديد</button>
+    </div>
+  </div>
+</main>
+
+<div id="admin"></div>
+
+<script>
+{
+const SRC='<!DOCTYPE html>\n'+document.documentElement.outerHTML;
+const $=s=>document.querySelector(s);
+const KEY='formDesignCfg';
+const DEF=JSON.parse($('#cfg').textContent);
+let C=JSON.parse(JSON.stringify(DEF));
+if(C.admin){try{const s=JSON.parse(localStorage.getItem(KEY)||'null');if(s)C={...C,...s,entries:{...C.entries,...(s.entries||{})},admin:true}}catch(e){}}
+
+const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const FIELDS=[['type','نوع الطلب'],['title','العنوان'],['msg','الرسالة'],['name','الاسم'],['phone','رقم الجوال']];
+
+/* ===== الخلفية والأشكال ===== */
+function art(){
+  const s=$('#bgart'),W=innerWidth,H=innerHeight,p=C.primary,M=Math.max(W,H);let h='';
+  if(C.shape==='circles'){
+    h=[[.08,.12,.2,.16],[.92,.18,.09,.12],[.85,.88,.24,.14],[.12,.85,.07,.18],[.55,.04,.04,.2]].map(([x,y,r,o])=>`<circle cx="${x*W}" cy="${y*H}" r="${r*M}" fill="${p}" opacity="${o}"/>`).join('')
+     +`<circle cx="${.2*W}" cy="${.5*H}" r="${.05*M}" fill="none" stroke="${p}" stroke-width="3" opacity=".25"/><circle cx="${.78*W}" cy="${.55*H}" r="${.03*M}" fill="none" stroke="${p}" stroke-width="3" opacity=".25"/>`;
+  }else if(C.shape==='blobs'){
+    const b='M152 32c26 22 40 60 30 94s-44 62-82 64-74-22-86-56 0-72 28-94 84-30 110-8z';
+    h=[[-.06,-.08,.0032,.16,0],[.72,.6,.0028,.13,40],[.8,-.1,.0016,.1,120],[.02,.7,.0018,.12,200]].map(([x,y,k,o,r])=>`<path d="${b}" fill="${p}" opacity="${o}" transform="translate(${x*W} ${y*H}) scale(${k*M}) rotate(${r} 100 100)"/>`).join('');
+  }else if(C.shape==='waves'){
+    h=`<path d="M0 0H${W}V${H*.2}C${W*.72} ${H*.32} ${W*.38} ${H*.06} 0 ${H*.22}Z" fill="${p}" opacity=".16"/>
+       <path d="M0 0H${W}V${H*.12}C${W*.7} ${H*.2} ${W*.3} ${H*.02} 0 ${H*.14}Z" fill="${p}" opacity=".18"/>
+       <path d="M0 ${H}H${W}V${H*.8}C${W*.65} ${H*.68} ${W*.3} ${H*.92} 0 ${H*.78}Z" fill="${p}" opacity=".14"/>`;
+  }else if(C.shape==='triangles'){
+    h=[[.1,.15,.12,15,.16],[.88,.25,.08,-20,.12],[.82,.85,.15,40,.14],[.15,.82,.06,-10,.2],[.5,.06,.04,60,.2]].map(([x,y,r,a,o])=>{const R=r*M,cx=x*W,cy=y*H;
+      const pts=[0,120,240].map(t=>{const q=(t+a)*Math.PI/180;return (cx+R*Math.sin(q)).toFixed(1)+','+(cy-R*Math.cos(q)).toFixed(1)}).join(' ');
+      return `<polygon points="${pts}" fill="${p}" opacity="${o}" stroke-linejoin="round"/>`}).join('');
+  }else if(C.shape==='dots'){
+    h=`<defs><pattern id="dp" width="26" height="26" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="2.2" fill="${p}" opacity=".28"/></pattern></defs><rect width="${W}" height="${H}" fill="url(#dp)"/><circle cx="${.9*W}" cy="${.1*H}" r="${.16*M}" fill="${p}" opacity=".12"/><circle cx="${.08*W}" cy="${.92*H}" r="${.12*M}" fill="${p}" opacity=".12"/>`;
+  }else if(C.shape==='farm'){
+    const k=Math.min(Math.max(Math.min(W,H)/700,.55),1.3),G=H,dk='#5b4129',wd='#8a5a2b';
+    const at=(x,y,sc,inner)=>`<g transform="translate(${x} ${y}) scale(${sc})">${inner}</g>`;
+    const sun=`<g class="spin slow">${Array.from({length:12},(_,i)=>`<rect x="-3" y="-68" width="6" height="18" rx="3" fill="#f2b632" transform="rotate(${i*30})"/>`).join('')}</g><circle r="40" fill="#f6c548"/>`;
+    const cloud=`<g fill="#fff" opacity=".9"><ellipse rx="62" ry="22"/><circle cx="-22" cy="-14" r="24"/><circle cx="16" cy="-22" r="30"/></g>`;
+    const blades=Array.from({length:8},(_,i)=>`<path d="M-2 -8L-6 -56L6 -56L2 -8Z" fill="${dk}" transform="rotate(${i*45})"/>`).join('');
+    const mill=`<path d="M-24 0L-6 -150M24 0L6 -150M-19 -40H19M-14 -80H14M-10 -118H10M-19 -40L14 -80M19 -40L-14 -80M-14 -80L10 -118M14 -80L-10 -118" stroke="${dk}" stroke-width="4" fill="none" stroke-linecap="round"/><path d="M8 -158L62 -170V-140Z" fill="${dk}"/><rect x="-8" y="-164" width="22" height="16" rx="4" fill="${dk}"/><g transform="translate(-10 -156)"><g class="spin">${blades}<circle r="8" fill="${dk}"/></g></g>`;
+    const well=`<rect x="-48" y="-62" width="96" height="62" rx="8" fill="#c9b79c"/><path d="M-48 -41H48M-48 -20H48M-16 -62V-41M22 -62V-41M4 -41V-20M-30 -41V-20M30 -41V-20M-12 -20V0M18 -20V0" stroke="#a8957a" stroke-width="2"/><ellipse cy="-62" rx="48" ry="9" fill="#4a3a28"/><path d="M-40 -128V-62M40 -128V-62" stroke="${wd}" stroke-width="7"/><path d="M-62 -124L0 -166L62 -124Z" fill="${p}"/><rect x="-42" y="-112" width="84" height="7" rx="3" fill="${wd}"/><g class="swing"><path d="M0 -105V-84" stroke="${dk}" stroke-width="2"/><path d="M-11 -84H11L8 -66H-8Z" fill="${wd}"/><path d="M-11 -84H11" stroke="${dk}" stroke-width="2"/></g>`;
+    const frond=a=>`<path d="M0 0Q34 -34 80 -8Q40 -20 0 0Z" fill="${p}" transform="rotate(${a})"/>`;
+    const palm=`<path d="M0 0C6 -50 -4 -110 8 -160" stroke="#9a6b3c" stroke-width="13" fill="none" stroke-linecap="round"/><path d="M-4 -30h11M-3 -60h11M-1 -90h11M2 -120h11" stroke="#7a522c" stroke-width="3"/><g transform="translate(8 -160)"><g class="sway2">${[160,-160,-120,-70,-30,10].map(frond).join('')}<circle cx="-6" cy="8" r="5" fill="#a0522d"/><circle cx="5" cy="9" r="5" fill="#a0522d"/><circle cx="-1" cy="16" r="5" fill="#a0522d"/></g></g>`;
+    const stalk=(x,h,d)=>`<g transform="translate(${x} 0)"><g class="sway" style="animation-delay:${d}s"><path d="M0 0Q3 ${-h/2} 0 ${-h}" stroke="#b8862f" stroke-width="2.5" fill="none"/>${Array.from({length:5},(_,j)=>{const y=-h+6+j*8;return `<ellipse cx="-4" cy="${y}" rx="3.2" ry="6" fill="#d4a338" transform="rotate(-25 -4 ${y})"/><ellipse cx="4" cy="${y}" rx="3.2" ry="6" fill="#d4a338" transform="rotate(25 4 ${y})"/>`}).join('')}<ellipse cy="${-h-2}" rx="3" ry="7" fill="#d4a338"/></g></g>`;
+    const wheat=Array.from({length:10},(_,i)=>stalk(i*16,70+(i%3)*14,-(i%4)*.7)).join('');
+    const birds=`<path d="M0 0q7 -7 14 0q7 -7 14 0M40 12q6 -6 12 0q6 -6 12 0M20 26q5 -5 10 0q5 -5 10 0" stroke="${dk}" stroke-width="2.2" fill="none" stroke-linecap="round"/>`;
+    h=at(.1*W,.13*H,k,sun)
+     +`<g class="drift" style="--dx:${W+320}px;animation-delay:-25s">${at(-160,.11*H,k,cloud)}</g>`
+     +`<g class="drift" style="--dx:${W+320}px;animation-delay:-60s;animation-duration:110s">${at(-160,.24*H,k*.75,cloud)}</g>`
+     +`<g class="fly" style="--fx:${-(W+260)}px">${at(W+60,.2*H,k,birds)}</g>`
+     +`<path d="M0 ${G-.17*H}C${.2*W} ${G-.26*H} ${.42*W} ${G-.12*H} ${.6*W} ${G-.15*H}S${.9*W} ${G-.22*H} ${W} ${G-.16*H}V${G}H0Z" fill="#e3c98f" opacity=".75"/>`
+     +at(.13*W,G-.19*H,k*1.1,mill)
+     +at(.88*W,G-.13*H,k*1.1,palm)+at(.95*W,G-.1*H,k*.8,palm)
+     +`<path d="M0 ${G-.08*H}C${.25*W} ${G-.14*H} ${.55*W} ${G-.03*H} ${W} ${G-.1*H}V${G}H0Z" fill="${p}" opacity=".35"/>`
+     +at(.76*W,G-.04*H,k*.9,well)
+     +at(.24*W,G-.05*H,k,wheat);
+  }
+  s.setAttribute('viewBox',`0 0 ${W} ${H}`);s.innerHTML=h;
+}
+const onR=()=>art();addEventListener('resize',onR);
+
+/* ===== تطبيق الإعدادات على الفورم ===== */
+function apply(){
+  const r=document.documentElement.style;
+  r.setProperty('--p',C.primary);r.setProperty('--bg',C.bg);r.setProperty('--r',C.radius+'px');r.setProperty('--f',`'${C.font}'`);
+  $('#tTitle').textContent=C.title;$('#tSub').textContent=C.sub;$('#send').textContent=C.btn;$('#tDone').textContent=C.done;
+  const cur=$('#type').value;
+  $('#type').innerHTML='<option value="">اختر...</option>'+C.options.map(o=>`<option value="${esc(o)}">${esc(o)}</option>`).join('');
+  if(C.options.includes(cur))$('#type').value=cur;
+  $('#warn').hidden=!(C.admin&&!C.formId);
+  art();
+}
+
+/* ===== عدادات الأحرف ===== */
+[['title',140],['msg',1000]].forEach(([id,n])=>{const el=$('#'+id),c=$('#c-'+id);
+  el.addEventListener('input',()=>{const l=el.value.length;c.textContent=l+' / '+n;c.classList.toggle('full',l>=n);$('#w-'+id).classList.remove('bad')})});
+$('#phone').addEventListener('input',e=>{const el=e.target;el.value=el.value.replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/\D/g,'').slice(0,10);$('#w-phone').classList.remove('bad')});
+['type','name'].forEach(id=>$('#'+id).addEventListener('input',()=>$('#w-'+id).classList.remove('bad')));
+
+function validate(){
+  const v={type:$('#type').value,title:$('#title').value.trim(),msg:$('#msg').value.trim(),name:$('#name').value.trim(),phone:$('#phone').value};
+  let ok=true,first=null;
+  for(const[k]of FIELDS){const bad=k==='phone'?(v[k]!==''&&!/^05\d{8}$/.test(v[k])):k==='name'?false:!v[k];$('#w-'+k).classList.toggle('bad',bad);if(bad){ok=false;first=first||k}}
+  if(first)$('#'+first).focus();
+  return ok?v:null;
+}
+
+/* ===== الإرسال إلى Google Forms ===== */
+$('#frm').addEventListener('submit',e=>{
+  e.preventDefault();const fe=$('#ferr');fe.style.display='none';
+  const v=validate();if(!v)return;
+  if(!C.formId||FIELDS.some(([k])=>!C.entries[k])){fe.textContent='الفورم مو مربوط بـ Google Forms بشكل كامل، فما راح توصل الردود.';fe.style.display='block';return}
+  const btn=$('#send');btn.disabled=true;btn.textContent='جاري الإرسال...';
+  let ifr=document.querySelector('iframe[name=gf]');
+  if(!ifr){ifr=document.createElement('iframe');ifr.name='gf';ifr.hidden=true;document.body.append(ifr)}
+  const f=document.createElement('form');f.method='POST';f.target='gf';f.hidden=true;
+  f.action=`https://docs.google.com/forms/d/e/${encodeURIComponent(C.formId)}/formResponse`;
+  for(const[k]of FIELDS){const i=document.createElement('input');i.name='entry.'+C.entries[k];i.value=v[k];f.append(i)}
+  document.body.append(f);
+  let fin=false;const finish=()=>{if(fin)return;fin=true;f.remove();btn.disabled=false;btn.textContent=C.btn;$('#frm').style.display='none';$('#done').style.display='block'};
+  f.submit();ifr.onload=finish;setTimeout(finish,5000);
+  if(!C.admin){try{localStorage.setItem('hafizSent',String(Date.now()))}catch(e){}$('#again').style.display='none'}
+});
+$('#again').addEventListener('click',()=>{$('#frm').reset();['title','msg'].forEach(id=>$('#'+id).dispatchEvent(new Event('input')));$('#done').style.display='none';$('#frm').style.display='grid'});
+
+/* ===== لوحة التحكم (تظهر لك أنت فقط) ===== */
+if(C.admin){
+  const COLORS=['#4a7c2f','#0f7b6c','#1d4ed8','#7c3aed','#be123c','#c2410c','#0e7490','#334155','#a16207'];
+  const BGS=['#f5edd9','#f3efe6','#eef4f1','#eef2fb','#fdf1ec','#f5f5f4','#ffffff','#1f2422'];
+  const SHAPES=[['farm','مزرعة وآبار'],['blobs','فقاعات'],['circles','دوائر'],['waves','أمواج'],['triangles','مثلثات'],['dots','نقاط'],['none','بدون']];
+  const FONTS=['Tajawal','Cairo','IBM Plex Sans Arabic','Almarai'];
+  $('#admin').innerHTML=`
+  <button id="gear" type="button" aria-label="لوحة التحكم"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+  <aside id="panel" aria-label="لوحة التحكم">
+    <div class="ph"><b>لوحة التحكم</b><button class="x" id="px" type="button" aria-label="إغلاق">×</button></div>
+    <div class="tabs"><button class="on" data-t="d" type="button">التصميم</button><button data-t="c" type="button">النصوص</button><button data-t="g" type="button">الربط</button></div>
+    <div class="pb">
+      <section class="on" id="s-d">
+        <div class="pg"><span>اللون الأساسي</span><div class="sw" id="swP">${COLORS.map(c=>`<button type="button" data-c="${c}" style="background:${c}" aria-label="${c}"></button>`).join('')}<input type="color" id="cP"></div></div>
+        <div class="pg"><span>لون الخلفية</span><div class="sw" id="swB">${BGS.map(c=>`<button type="button" data-c="${c}" style="background:${c}" aria-label="${c}"></button>`).join('')}<input type="color" id="cB"></div></div>
+        <div class="pg"><span>الأشكال في الخلفية</span><div class="shp" id="shp">${SHAPES.map(([k,n])=>`<button type="button" data-s="${k}">${n}</button>`).join('')}</div></div>
+        <div class="pg"><span>استدارة الزوايا: <b id="rv"></b></span><input type="range" id="rad" min="0" max="32" step="1"></div>
+        <div class="pg"><span>الخط</span><select id="fnt">${FONTS.map(f=>`<option>${f}</option>`).join('')}</select></div>
+      </section>
+      <section id="s-c">
+        <div class="pg"><span>العنوان الرئيسي</span><input type="text" id="iT"></div>
+        <div class="pg"><span>الوصف تحت العنوان</span><textarea id="iS"></textarea></div>
+        <div class="pg"><span>نص زر الإرسال</span><input type="text" id="iB"></div>
+        <div class="pg"><span>رسالة بعد الإرسال</span><textarea id="iD"></textarea></div>
+        <div class="pg"><span>خيارات القائمة المنسدلة (كل خيار في سطر)</span><textarea id="iO"></textarea>
+          <div class="note" style="margin-top:6px">لازم تكون الخيارات مكتوبة بنفس الحروف بالضبط في Google Forms.</div></div>
+      </section>
+      <section id="s-g">
+        <div class="note">الخطوات:
+          <ol>
+            <li>سو فورم في Google Forms فيه ٥ أسئلة بهالترتيب: نوع الطلب (قائمة منسدلة)، العنوان، الرسالة، الاسم، رقم الجوال.</li>
+            <li>من النقاط الثلاث فوق اختر "الحصول على رابط مملوء مسبقًا".</li>
+            <li>عبّي كل الأسئلة بأي كلام واضغط "الحصول على الرابط" ثم انسخه.</li>
+            <li>الصقه هنا تحت واضغط "استخراج".</li>
+          </ol></div>
+        <div class="pg" style="margin-top:12px"><span>الرابط المملوء مسبقًا</span><textarea id="gl" dir="ltr" placeholder="https://docs.google.com/forms/d/e/.../viewform?usp=pp_url&entry.123=..."></textarea>
+          <button type="button" class="b1" id="gx" style="width:100%;margin-top:6px;font:inherit;font-weight:700;padding:10px;border-radius:10px;border:0;cursor:pointer">استخراج</button>
+          <div class="st" id="gst"></div></div>
+        <div class="pg"><span>كود الفورم</span><input type="text" id="gid" dir="ltr"></div>
+        <div class="pg"><span>أرقام الأسئلة (entry)</span><div class="ids">${FIELDS.map(([k,n])=>`<label for="e-${k}">${n}</label><input type="text" id="e-${k}" inputmode="numeric">`).join('')}</div></div>
+      </section>
+    </div>
+    <div class="pf">
+      <button type="button" class="b1" id="bS">حفظ التعديلات</button>
+      <button type="button" class="b2" id="bX">تنزيل النسخة النهائية للزوار</button>
+      <button type="button" class="b3" id="bR">رجوع للتصميم الافتراضي</button>
+    </div>
+  </aside>
+  <div class="toast" id="toast"></div>`;
+
+  const toast=t=>{const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),2200)};
+  const sync=()=>{
+    $('#cP').value=C.primary;$('#cB').value=C.bg;$('#rad').value=C.radius;$('#rv').textContent=C.radius;$('#fnt').value=C.font;
+    document.querySelectorAll('#shp button').forEach(b=>b.classList.toggle('on',b.dataset.s===C.shape));
+    $('#iT').value=C.title;$('#iS').value=C.sub;$('#iB').value=C.btn;$('#iD').value=C.done;$('#iO').value=C.options.join('\n');
+    $('#gid').value=C.formId;FIELDS.forEach(([k])=>$('#e-'+k).value=C.entries[k]);
+  };
+  const upd=()=>{apply();try{localStorage.setItem(KEY,JSON.stringify(C))}catch(e){}};
+
+  $('#gear').onclick=()=>$('#panel').classList.add('open');
+  $('#px').onclick=()=>$('#panel').classList.remove('open');
+  document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
+    document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x===b));
+    document.querySelectorAll('.pb section').forEach(s=>s.classList.toggle('on',s.id==='s-'+b.dataset.t))});
+  $('#swP').onclick=e=>{const c=e.target.dataset.c;if(c){C.primary=c;sync();upd()}};
+  $('#swB').onclick=e=>{const c=e.target.dataset.c;if(c){C.bg=c;sync();upd()}};
+  $('#cP').oninput=e=>{C.primary=e.target.value;upd()};
+  $('#cB').oninput=e=>{C.bg=e.target.value;upd()};
+  $('#shp').onclick=e=>{const s=e.target.dataset.s;if(s){C.shape=s;sync();upd()}};
+  $('#rad').oninput=e=>{C.radius=+e.target.value;$('#rv').textContent=C.radius;upd()};
+  $('#fnt').onchange=e=>{C.font=e.target.value;upd()};
+  [['iT','title'],['iS','sub'],['iB','btn'],['iD','done']].forEach(([id,k])=>$('#'+id).oninput=e=>{C[k]=e.target.value;upd()});
+  $('#iO').oninput=e=>{C.options=e.target.value.split('\n').map(s=>s.trim()).filter(Boolean);upd()};
+  $('#gid').oninput=e=>{C.formId=e.target.value.trim();upd()};
+  FIELDS.forEach(([k])=>$('#e-'+k).oninput=e=>{C.entries[k]=e.target.value.replace(/\D/g,'');upd()});
+
+  $('#gx').onclick=()=>{
+    const u=$('#gl').value.trim(),st=$('#gst');st.className='st b';
+    if(/\/forms\/d\/(?!e\/)[^/]+\/edit/.test(u)){st.textContent='هذا رابط التعديل. أبي الرابط المملوء مسبقًا (خطوة ٢ و٣).';return}
+    const m=u.match(/\/forms\/d\/e\/([^/?#]+)/);
+    if(!m){st.textContent='ما لقيت كود الفورم في الرابط. تأكد إنك نسخت الرابط كامل.';return}
+    const ids=[...u.matchAll(/entry\.(\d+)=/g)].map(x=>x[1]).filter((v,i,a)=>a.indexOf(v)===i);
+    C.formId=m[1];
+    FIELDS.forEach(([k],i)=>{if(ids[i])C.entries[k]=ids[i]});
+    sync();upd();
+    if(ids.length<5){st.textContent=`لقيت ${ids.length} أسئلة بس من ٥. عبّي كل الأسئلة في الرابط المسبق وجرب مرة ثانية.`}
+    else{st.className='st g';st.textContent='تم الربط! جرب ترسل طلب وشوف هل وصل في Google Forms.'}
+  };
+  $('#bS').onclick=()=>{upd();toast('تم الحفظ')};
+  $('#bR').onclick=()=>{const keep={formId:C.formId,entries:C.entries};C={...JSON.parse(JSON.stringify(DEF)),...keep};sync();upd();toast('رجع التصميم الافتراضي')};
+  $('#bX').onclick=()=>{
+    const out=SRC.replace(/(<script id="cfg" type="application\/json">)[\s\S]*?(<\/script>)/,(_,a,b)=>a+JSON.stringify({...C,admin:false}).replace(/</g,'\\u003c')+b);
+    const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([out],{type:'text/html'}));a.download='form.html';document.body.append(a);a.click();a.remove();
+    toast(C.formId?'تم التنزيل':'تم التنزيل، بس انتبه: الفورم مو مربوط');
+  };
+  sync();
+}
+apply();
+if(!C.admin){try{if(localStorage.getItem('hafizSent')){$('#frm').style.display='none';$('#done').style.display='block';$('#done h2').textContent='طلبك واصل من قبل';$('#tDone').textContent='شكراً لك! يمديك ترسل طلب واحد بس، ونتواصل معك قريب.';$('#again').style.display='none'}}catch(e){}}
+}
+</script></body></html>
